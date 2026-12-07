@@ -129,6 +129,15 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         Self { accounting, ..self }
     }
 
+    /// The callback without its failed-call hook, for a host that logs no row for a failed call.
+    #[must_use]
+    pub fn skipping_failed_calls(mut self) -> Self {
+        self.manifest
+            .subscriptions
+            .retain(|subscription| subscription.hook != Hook::PostCallFailure);
+        self
+    }
+
     pub fn writer(&self) -> &Arc<SpendLogWriter<S>> {
         &self.writer
     }
