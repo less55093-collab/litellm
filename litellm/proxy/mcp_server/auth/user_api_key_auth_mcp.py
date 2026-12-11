@@ -44,6 +44,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
     CeilingResolver,
     resolve_agent_access_group_ceiling,
     resolve_managed_agent_ceilings,
+    resolve_writer_agent_access_group_ceiling,
 )
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
@@ -104,6 +105,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
 if TYPE_CHECKING:
+    from litellm.proxy.auth.auth_checks import PersonalKeyOwnerTeams
     from litellm.proxy.utils import PrismaClient
 
 
@@ -2230,7 +2232,11 @@ class MCPRequestHandler:
         access: MCPServerAccess,
         user_api_key_auth: UserAPIKeyAuth | None,
     ) -> MCPServerAccess:
-        if user_api_key_auth is None or not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+        if (
+            access.scope == "unresolved"
+            or user_api_key_auth is None
+            or not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth)
+        ):
             return access
         caller_capped, caller_restricts = await MCPRequestHandler.apply_agent_caller_ceiling(
             access.server_ids,
@@ -2247,6 +2253,7 @@ class MCPRequestHandler:
         *,
         keyless_source: bool = False,
         require_readable_team_policy: bool = False,
+        require_readable_ceilings: bool = False,
     ) -> MCPServerAccess:
         """
         Get list of allowed MCP servers for the given user/key based on permissions.
@@ -2282,7 +2289,10 @@ class MCPRequestHandler:
             # matters: the no_mcp_servers opt-out below reads the caller's own object_permission, so above
             # this branch a user's own opt-out would wrongly zero their TEAMS' grants too (each source is
             # independent; an opt-out silences only its own source, inside the recursive call).
-            multi_source_access: Final = await MCPRequestHandler._multi_source_server_access(user_api_key_auth)
+            multi_source_access: Final = await MCPRequestHandler._multi_source_server_access(
+                user_api_key_auth,
+                require_readable_ceilings=require_readable_ceilings,
+            )
             if multi_source_access is not None:
                 return await MCPRequestHandler._apply_agent_caller_ceiling_to_multi_source_server_access(
                     multi_source_access,
@@ -2290,7 +2300,9 @@ class MCPRequestHandler:
                 )
 
             # Get allowed servers from key and team
-            allowed_mcp_servers_for_key = await MCPRequestHandler._get_allowed_mcp_servers_for_key(user_api_key_auth)
+            allowed_mcp_servers_for_key: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_key(
+                user_api_key_auth, require_readable=require_readable_ceilings
+            )
 
             # Only an explicit opt-out overrides additive grants. An empty group
             # scope uses the same marker to restrict inheritance below.
@@ -2306,7 +2318,9 @@ class MCPRequestHandler:
                 require_readable_policy=require_readable_team_policy,
             )
 
-            key_access_group_grants = await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth)
+            key_access_group_grants: Final = await MCPRequestHandler._get_key_access_group_mcp_server_extras(
+                user_api_key_auth, require_readable=require_readable_ceilings
+            )
 
             #########################################################
             # Calculate key/team allowed servers using inheritance and intersection logic
@@ -2390,8 +2404,15 @@ class MCPRequestHandler:
             if user_api_key_auth and user_api_key_auth.agent_id:
                 agent_capped: Final = _agent_capped_servers(
                     allowed_mcp_servers,
-                    await MCPRequestHandler.get_allowed_mcp_servers_for_agent(user_api_key_auth),
-                    await MCPRequestHandler._get_agent_access_group_server_ceiling(user_api_key_auth),
+                    await MCPRequestHandler.get_allowed_mcp_servers_for_agent(
+                        user_api_key_auth, require_readable=require_readable_ceilings
+                    ),
+                    await MCPRequestHandler._get_agent_access_group_server_ceiling(
+                        user_api_key_auth,
+                        resolve_writer_agent_access_group_ceiling
+                        if require_readable_ceilings
+                        else resolve_agent_access_group_ceiling,
+                    ),
                 )
                 if agent_capped is not None:
                     has_lower_level_mcp_restrictions = True
@@ -2419,16 +2440,20 @@ class MCPRequestHandler:
             #########################################################
             # Apply org-level ceiling if org_id is set
             #########################################################
-            allowed_mcp_servers, org_restricts = await MCPRequestHandler._apply_primary_org_ceiling(
+            org_ceiling: Final = await MCPRequestHandler._apply_primary_org_ceiling(
                 allowed_mcp_servers,
                 user_api_key_auth,
                 has_lower_level_mcp_restrictions,
                 keyless_source=keyless_source,
+                require_readable_ceilings=require_readable_ceilings,
             )
+            if org_ceiling is None:
+                return MCPServerAccess(server_ids=(), scope="unresolved")
+            org_capped, org_restricts = org_ceiling
 
             declares_key_mcp_scope: Final = getattr(key_object_permission, "mcp_servers", None) is not None
             return MCPServerAccess(
-                server_ids=tuple(set(allowed_mcp_servers) - {SpecialMCPServerNames.no_mcp_servers.value}),
+                server_ids=tuple(set(org_capped) - {SpecialMCPServerNames.no_mcp_servers.value}),
                 scope=(
                     "scoped"
                     if has_lower_level_mcp_restrictions or org_restricts or declares_key_mcp_scope
@@ -2448,7 +2473,8 @@ class MCPRequestHandler:
         user_api_key_auth: UserAPIKeyAuth | None,
         has_lower_level_mcp_restrictions: bool,
         keyless_source: bool = False,
-    ) -> tuple[list[str], bool]:
+        require_readable_ceilings: bool = False,
+    ) -> tuple[Sequence[str], bool] | None:
         """Cap the resolved server list by this caller's org ceiling: an explicit org list intersects
         lower-level restrictions (else becomes the ceiling); no org or an empty list leaves it unchanged.
 
@@ -2463,8 +2489,12 @@ class MCPRequestHandler:
         ``None``, so key auth cannot silently shed a ceiling an operator did configure."""
         if not (user_api_key_auth and user_api_key_auth.org_id):
             return allowed_mcp_servers, False
-        allowed_mcp_servers_for_org: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_org(user_api_key_auth)
+        allowed_mcp_servers_for_org: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_org(
+            user_api_key_auth, from_writer=require_readable_ceilings
+        )
         if allowed_mcp_servers_for_org is None:
+            if require_readable_ceilings:
+                return None
             verbose_logger.warning(
                 "MCP org ceiling unresolved for org_id=%r; %s",
                 user_api_key_auth.org_id,
@@ -2887,7 +2917,11 @@ class MCPRequestHandler:
         return await MCPRequestHandler._narrow_tools_to_toolset(sorted(allowed), server_id, auth)
 
     @staticmethod
-    async def _multi_source_server_access(user_api_key_auth: UserAPIKeyAuth | None) -> MCPServerAccess | None:
+    async def _multi_source_server_access(
+        user_api_key_auth: UserAPIKeyAuth | None,
+        *,
+        require_readable_ceilings: bool = False,
+    ) -> MCPServerAccess | None:
         """Server access for the two caller shapes pinned to no single team, each resolved per grant
         source: a keyless admitted subject (its own grants plus its teams') and, under
         ``personal_key_model_access_from_teams``, a personal key (its owner's teams). None for every
@@ -2901,7 +2935,10 @@ class MCPRequestHandler:
                 server_ids=tuple(await MCPRequestHandler.resolve_admitted_subject_servers(user_api_key_auth)),
             )
         if personal_key_inherits_team_grants(user_api_key_auth):
-            return await MCPRequestHandler.resolve_personal_key_team_servers(user_api_key_auth)
+            return await MCPRequestHandler.resolve_personal_key_team_servers(
+                user_api_key_auth,
+                require_readable_ceilings=require_readable_ceilings,
+            )
         return None
 
     @staticmethod
@@ -2931,6 +2968,29 @@ class MCPRequestHandler:
             proxy_logging_obj=proxy_logging_obj,
             check_db_only=bool(auth.requires_fresh_policy),
         )
+        return MCPRequestHandler._personal_key_sources_of(auth, teams)
+
+    @staticmethod
+    async def _personal_key_owner_teams_with_status(auth: UserAPIKeyAuth) -> "PersonalKeyOwnerTeams":
+        from litellm.proxy.auth.auth_checks import personal_key_owner_teams_with_status
+        from litellm.proxy.proxy_server import (
+            prisma_client,
+            proxy_logging_obj,
+            user_api_key_cache,
+        )
+
+        return await personal_key_owner_teams_with_status(
+            valid_token=auth,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=bool(auth.requires_fresh_policy),
+        )
+
+    @staticmethod
+    def _personal_key_sources_of(
+        auth: UserAPIKeyAuth, teams: Sequence[LiteLLM_TeamTable]
+    ) -> tuple[UserAPIKeyAuth, ...]:
         return tuple(
             auth.model_copy(
                 update=MappingProxyType(
@@ -2961,18 +3021,41 @@ class MCPRequestHandler:
     @staticmethod
     async def personal_key_team_server_grants(
         auth: UserAPIKeyAuth,
+        *,
+        require_readable_ceilings: bool = False,
     ) -> tuple[tuple[UserAPIKeyAuth, MCPServerAccess], ...]:
-        sources: Final = await MCPRequestHandler.personal_key_team_sources(auth)
+        if not require_readable_ceilings:
+            return await MCPRequestHandler._resolve_personal_key_sources(
+                await MCPRequestHandler.personal_key_team_sources(auth), require_readable_ceilings=False
+            )
+        owner_teams: Final = await MCPRequestHandler._personal_key_owner_teams_with_status(auth)
+        grantor_teams: Final = (*owner_teams.teams, *owner_teams.over_budget)
+        if owner_teams.unreadable or not all(
+            MCPRequestHandler._personal_key_team_permission_is_readable(team) for team in grantor_teams
+        ):
+            verbose_logger.warning("MCP grant reach: a read in a personal key's owner chain failed, granting nothing")
+            return ((auth, MCPServerAccess(server_ids=(), scope="unresolved")),)
+        return await MCPRequestHandler._resolve_personal_key_sources(
+            MCPRequestHandler._personal_key_sources_of(auth, grantor_teams), require_readable_ceilings=True
+        )
 
+    @staticmethod
+    async def _resolve_personal_key_sources(
+        sources: Sequence[UserAPIKeyAuth], *, require_readable_ceilings: bool
+    ) -> tuple[tuple[UserAPIKeyAuth, MCPServerAccess], ...]:
         async def resolve_source(source: UserAPIKeyAuth) -> tuple[UserAPIKeyAuth, MCPServerAccess]:
             try:
                 return source, await MCPRequestHandler.get_mcp_server_access(
                     source,
                     require_readable_team_policy=True,
+                    require_readable_ceilings=require_readable_ceilings,
                 )
             except Exception as e:  # noqa: BLE001  # an unreadable team grant must not widen inherited access
                 verbose_logger.warning("MCP access lookup failed for owner team %r: %s", source.team_id, e)
-                return source, MCPServerAccess(server_ids=(), scope="scoped")
+                return source, MCPServerAccess(
+                    server_ids=(),
+                    scope="unresolved" if require_readable_ceilings else "scoped",
+                )
 
         return tuple(await asyncio.gather(*(resolve_source(source) for source in sources)))
 
@@ -3043,10 +3126,19 @@ class MCPRequestHandler:
             return {source.team_id: applicable} if applicable else None
 
     @staticmethod
-    async def resolve_personal_key_team_servers(auth: UserAPIKeyAuth) -> MCPServerAccess:
+    async def resolve_personal_key_team_servers(
+        auth: UserAPIKeyAuth,
+        *,
+        require_readable_ceilings: bool = False,
+    ) -> MCPServerAccess:
         """Union of what the owner's teams grant the personal key, each answered by the canonical
         resolver. Unscoped only when some team leaves the key unscoped, as a team key of it would be."""
-        grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
+        grants: Final = await MCPRequestHandler.personal_key_team_server_grants(
+            auth,
+            require_readable_ceilings=require_readable_ceilings,
+        )
+        if any(access.scope == "unresolved" for _source, access in grants):
+            return MCPServerAccess(server_ids=(), scope="unresolved")
         server_ids: Final = tuple(dict.fromkeys(chain.from_iterable(access.server_ids for _source, access in grants)))
         unscoped: Final = any(access.scope == "unscoped" for _source, access in grants)
         return MCPServerAccess(server_ids=server_ids, scope="unscoped" if unscoped else "scoped")
@@ -3713,8 +3805,80 @@ class MCPRequestHandler:
         return False
 
     @staticmethod
+    async def _grant_reach_org_id(org_id: str | None, team_id: str | None) -> str | None:
+        if org_id is not None or team_id is None:
+            return org_id
+        from litellm.proxy.auth.auth_checks import get_team_object
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        team_obj: Final = await get_team_object(
+            team_id=team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache, check_db_only=True
+        )
+        return team_obj.organization_id
+
+    @staticmethod
+    async def grant_reach(
+        permission: LiteLLM_ObjectPermissionTable,
+        *,
+        team_id: str | None = None,
+        org_id: str | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        access_group_ids: Sequence[str] = (),
+    ) -> frozenset[str]:
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.proxy import proxy_server
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        if SpecialMCPServerNames.no_mcp_servers.value in (permission.mcp_servers or ()):
+            return frozenset()
+        try:
+            effective_org_id: Final = await MCPRequestHandler._grant_reach_org_id(org_id, team_id)
+        except Exception as e:  # noqa: BLE001  # fail closed if the team's organization ceiling cannot be read
+            verbose_logger.warning(
+                "MCP grant reach failed closed: organization of team_id=%r unreadable (%s)", team_id, type(e).__name__
+            )
+            return frozenset()
+        carrier: Final = UserAPIKeyAuth(
+            api_key="grant-reach" if (user_id is not None and team_id is None) else None,
+            object_permission=permission,
+            team_id=team_id,
+            org_id=effective_org_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            access_group_ids=list(access_group_ids),
+        ).model_copy(update={"requires_fresh_policy": True})
+        try:
+            access: Final = await MCPRequestHandler.get_mcp_server_access(
+                carrier, require_readable_team_policy=True, require_readable_ceilings=True
+            )
+        except Exception as e:  # noqa: BLE001  # fail closed if team or org policy cannot be read
+            verbose_logger.warning(
+                "MCP grant reach failed closed: policy unreadable for team_id=%r org_id=%r user_id=%r agent_id=%r (%s)",
+                team_id,
+                effective_org_id,
+                user_id,
+                agent_id,
+                type(e).__name__,
+            )
+            return frozenset()
+        if access.scope == "unresolved":
+            return frozenset()
+        scoped_servers: Final = frozenset(access.server_ids)
+        settings: Final = as_str_mapping(getattr(proxy_server, "general_settings", None))
+        respects_scope: Final = bool(settings and settings.get("mcp_allow_all_keys_respects_mcp_scope", False))
+        reach: Final = (
+            scoped_servers
+            if respects_scope and access.scope == "scoped"
+            else scoped_servers | frozenset(global_mcp_server_manager.get_allow_all_keys_server_ids())
+        )
+        return frozenset(global_mcp_server_manager._filter_builtin_artifacts_for_caller(tuple(reach), carrier))
+
+    @staticmethod
     async def _get_key_access_group_mcp_server_extras(
         user_api_key_auth: UserAPIKeyAuth | None = None,
+        *,
+        require_readable: bool = False,
     ) -> list[str]:
         """
         Resolve the key's unified `access_group_ids` (LiteLLM_AccessGroupTable) to
@@ -3752,6 +3916,8 @@ class MCPRequestHandler:
             # Permission entries may be server_ids OR names/aliases — expand to ids.
             return global_mcp_server_manager.expand_permission_list(raw_server_ids)
         except Exception as e:
+            if require_readable:
+                raise
             verbose_logger.warning("Failed to get key access group MCP server grants: %s", e)
             return []
 
@@ -3772,6 +3938,8 @@ class MCPRequestHandler:
     @staticmethod
     async def _get_allowed_mcp_servers_for_key(
         user_api_key_auth: UserAPIKeyAuth | None = None,
+        *,
+        require_readable: bool = False,
     ) -> list[str]:
         """
         Get the key's own MCP ceiling from its object_permission
@@ -3853,6 +4021,8 @@ class MCPRequestHandler:
             all_servers: Final = direct_mcp_servers + access_group_servers + tool_perm_servers + toolset_servers
             return list(MCPRequestHandler._server_grants_with_group_scope(set(all_servers), key_object_permission))
         except Exception as e:
+            if require_readable:
+                raise
             verbose_logger.warning("Failed to get allowed MCP servers for key: %s", e)
             return []
 
@@ -4085,6 +4255,8 @@ class MCPRequestHandler:
     @staticmethod
     async def _get_org_object_permission(
         user_api_key_auth: UserAPIKeyAuth | None = None,
+        *,
+        from_writer: bool = False,
     ) -> LiteLLM_ObjectPermissionTable | None:
         """
         Get org object_permission via the established ``get_org_object`` /
@@ -4121,6 +4293,7 @@ class MCPRequestHandler:
                 user_api_key_cache=user_api_key_cache,
                 parent_otel_span=user_api_key_auth.parent_otel_span,
                 proxy_logging_obj=proxy_logging_obj,
+                check_db_only=from_writer,
             )
         except OrganizationNotFoundError as e:
             # CONFIRMED absent: places no ceiling. Every OTHER exception propagates as an unresolvable
@@ -4145,6 +4318,8 @@ class MCPRequestHandler:
     @staticmethod
     async def _get_allowed_mcp_servers_for_org(
         user_api_key_auth: UserAPIKeyAuth | None = None,
+        *,
+        from_writer: bool = False,
     ) -> list[str] | None:
         """
         Get allowed MCP servers for an organization.
@@ -4158,7 +4333,9 @@ class MCPRequestHandler:
         level is there to prevent.
         """
         try:
-            object_permissions: Final = await MCPRequestHandler._get_org_object_permission(user_api_key_auth)
+            object_permissions: Final = await MCPRequestHandler._get_org_object_permission(
+                user_api_key_auth, from_writer=from_writer
+            )
 
             if object_permissions is None:
                 return []
@@ -4730,6 +4907,8 @@ class MCPRequestHandler:
     @staticmethod
     async def _get_agent_object_permission(
         user_api_key_auth: UserAPIKeyAuth | None = None,
+        *,
+        require_readable: bool = False,
     ) -> LiteLLM_ObjectPermissionTable | None:
         """
         Get agent object_permission via the established ``get_object_permission``
@@ -4741,7 +4920,7 @@ class MCPRequestHandler:
         no permission. An agent that LINKS one we cannot load raises ``UnloadableEntitlementError``,
         since a known entitlement with unknown contents must deny rather than read as unrestricted.
         """
-        from litellm.proxy.proxy_server import prisma_client
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
         if not user_api_key_auth or not user_api_key_auth.agent_id:
             return None
@@ -4756,7 +4935,13 @@ class MCPRequestHandler:
             return None
 
         agent_id: Final = user_api_key_auth.agent_id
-        object_permission_id: Final = await MCPRequestHandler._agent_object_permission_id(agent_id, prisma_client)
+        object_permission_id: Final = (
+            await MCPRequestHandler.agent_object_permission_id_strict(
+                agent_id, prisma_client, user_api_key_cache, fresh=True
+            )
+            if require_readable
+            else await MCPRequestHandler._agent_object_permission_id(agent_id, prisma_client)
+        )
         if object_permission_id is None:
             return None
 
@@ -4771,6 +4956,8 @@ class MCPRequestHandler:
     async def get_allowed_mcp_servers_for_agent(
         user_api_key_auth: UserAPIKeyAuth | None = None,
         agent_object_permission: LiteLLM_ObjectPermissionTable | None = None,
+        *,
+        require_readable: bool = False,
     ) -> list[str]:
         """
         Get allowed MCP servers for an agent (from the agent's object_permission).
@@ -4786,6 +4973,7 @@ class MCPRequestHandler:
             user_api_key_auth: User auth with agent_id
             agent_object_permission: Pre-fetched object_permission to avoid duplicate DB query.
                 If None, will be fetched from DB.
+            require_readable: Raise when the agent's grants cannot be read instead of reading none.
         """
         if not user_api_key_auth or not user_api_key_auth.agent_id:
             return []
@@ -4793,7 +4981,9 @@ class MCPRequestHandler:
         obj_perm: Final = (
             agent_object_permission
             if agent_object_permission is not None
-            else await MCPRequestHandler._get_agent_object_permission(user_api_key_auth)
+            else await MCPRequestHandler._get_agent_object_permission(
+                user_api_key_auth, require_readable=require_readable
+            )
         )
         if obj_perm is None:
             return []
@@ -4821,7 +5011,11 @@ class MCPRequestHandler:
                 )
             )
         except Exception as e:
-            if managed_agent_policy(user_api_key_auth) is not None or isinstance(e, UnloadableEntitlementError):
+            if (
+                require_readable
+                or managed_agent_policy(user_api_key_auth) is not None
+                or isinstance(e, UnloadableEntitlementError)
+            ):
                 raise
             verbose_logger.warning("Failed to get allowed MCP servers for agent: %s", e)
             return []

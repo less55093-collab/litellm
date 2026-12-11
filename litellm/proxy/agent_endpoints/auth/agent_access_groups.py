@@ -45,6 +45,20 @@ async def _registry_access_group_ids(agent_id: str) -> AccessGroupIds:
     return tuple(agent.access_group_ids or ()) if agent is not None else ()
 
 
+async def _writer_access_group_ids(agent_id: str) -> AccessGroupIds:
+    from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
+    from litellm.proxy.proxy_server import prisma_client
+    from litellm.repositories.table_repositories import AgentsRepository
+
+    agent: Final = await bounded_db_lookup(
+        AgentsRepository(prisma_client, use_writer=True).table.find_unique(where={"agent_id": agent_id}),
+        name="agent_access_groups",
+    )
+    if agent is None:
+        return await _registry_access_group_ids(agent_id)
+    return tuple(agent.access_group_ids or ())
+
+
 async def _load_access_group(access_group_id: str, *, check_db_only: bool = False) -> LoadedAccessGroup:
     from litellm.proxy.auth.auth_checks import AccessGroupNotFoundError, get_access_object
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
@@ -121,3 +135,7 @@ async def resolve_managed_agent_ceilings(agent: "AgentResponse") -> tuple[AgentA
         agent.agent_id, load_access_group_ids=manual_ids, load_access_group=authoritative_group
     )
     return (manual,) if manual is not None else ()
+
+
+async def resolve_writer_agent_access_group_ceiling(agent_id: str) -> AgentAccessGroupCeiling | None:
+    return await resolve_agent_access_group_ceiling(agent_id, _writer_access_group_ids, check_db_only=True)
